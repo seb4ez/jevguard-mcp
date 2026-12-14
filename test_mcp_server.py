@@ -64,7 +64,7 @@ class TestProtocolHandshake(unittest.TestCase):
         result = response.get("result", {})
         self.assertEqual(result.get("protocolVersion"), "2024-11-05")
         self.assertEqual(result.get("serverInfo", {}).get("name"), "jevguard-mcp")
-        self.assertEqual(result.get("serverInfo", {}).get("version"), "1.1.0")
+        self.assertEqual(result.get("serverInfo", {}).get("version"), "1.2.0")
         self.assertIn("tools", result.get("capabilities", {}))
 
     def test_notifications_initialized_produces_no_response(self):
@@ -2922,6 +2922,86 @@ class TestAuditPointVerifications(unittest.TestCase):
         self.assertEqual(cache.get("fp_zero_lru"), {"ok": True})
         self.assertEqual(len(cache._memory_lru), 0)
         cache.close()
+
+    def test_multi_provider_gemini_and_subq_dispatch_offline(self):
+        captured = []
+
+        class _FakeHTTPResp:
+            def __init__(self, body_dict):
+                self._raw = json.dumps(body_dict).encode("utf-8")
+
+            def read(self, n=-1):
+                return self._raw
+
+            def getcode(self):
+                return 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_open(self_opener, req, timeout=30.0):
+            captured.append({
+                "url": req.full_url,
+                "headers": {k.lower(): v for k, v in req.header_items()},
+                "body": json.loads(req.data.decode("utf-8")),
+            })
+            return _FakeHTTPResp({
+                "answers": {
+                    "route": {
+                        "type": "choice",
+                        "choice": "billing",
+                        "confidence": 0.95,
+                        "probabilities": {"billing": 0.95, "support": 0.05},
+                    }
+                },
+                "usage": {"input_tokens": 42},
+            })
+
+        registry = ToolRegistry(cache_db_path=":memory:")
+        try:
+            with mock.patch("urllib.request.OpenerDirector.open", _fake_open):
+                with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "gem-mcp-key"}, clear=True):
+                    res_gem = registry.execute_tool("jevguard_evaluate", {
+                        "provider": "gemini",
+                        "state": "Refund requested for order #123",
+                        "questions": {
+                            "route": {
+                                "type": "choice",
+                                "instructions": "Pick queue",
+                                "criteria": {"billing": "Refunds", "support": "General"},
+                            }
+                        },
+                        "auto_inject_escapes": False,
+                    })
+                    self.assertTrue(res_gem["success"])
+                    self.assertEqual(captured[0]["url"], "https://generativelanguage.googleapis.com/v1beta/decisions")
+                    self.assertEqual(captured[0]["headers"].get("x-goog-api-key"), "gem-mcp-key")
+                    self.assertIn("input", captured[0]["body"])
+                    self.assertEqual(captured[0]["body"]["model"], "gemini-decision-1")
+
+                with mock.patch.dict(os.environ, {"SUBQ_API_KEY": "subq-mcp-key"}, clear=True):
+                    res_subq = registry.execute_tool("jevguard_evaluate", {
+                        "provider": "subq",
+                        "state": "Refund requested for order #456",
+                        "questions": {
+                            "route": {
+                                "type": "choice",
+                                "instructions": "Pick queue",
+                                "criteria": {"billing": "Refunds", "support": "General"},
+                            }
+                        },
+                        "auto_inject_escapes": False,
+                    })
+                    self.assertTrue(res_subq["success"])
+                    self.assertEqual(captured[1]["url"], "https://api.subq.ai/v1/systemone")
+                    self.assertEqual(captured[1]["headers"].get("authorization"), "Bearer subq-mcp-key")
+                    self.assertIn("state", captured[1]["body"])
+                    self.assertEqual(captured[1]["body"]["model"], "subq-snap-1.3")
+        finally:
+            registry.close()
 
 
 if __name__ == "__main__":

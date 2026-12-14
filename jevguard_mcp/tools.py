@@ -87,7 +87,14 @@ def is_authorized_endpoint(endpoint: str) -> bool:
     if not hostname:
         return False
 
-    allowed_hosts = {"api.typesafe.ai", "typesafe.ai"}
+    allowed_hosts = {
+        "api.typesafe.ai",
+        "typesafe.ai",
+        "generativelanguage.googleapis.com",
+        "api.subq.ai",
+        "subq.ai",
+        "openrouter.ai",
+    }
     custom_allowed = os.environ.get("JEVGUARD_ALLOWED_ENDPOINTS", "")
     if custom_allowed:
         for entry in custom_allowed.split(","):
@@ -103,6 +110,91 @@ def is_authorized_endpoint(endpoint: str) -> bool:
                     pass
 
     return hostname in allowed_hosts
+
+
+_PROVIDER_SPECS: Dict[str, Dict[str, Any]] = {
+    "typesafe": {
+        "name": "typesafe",
+        "default_endpoint": "https://api.typesafe.ai/v1/systemone",
+        "default_model": "jev-latest",
+        "env_vars": ("TYPESAFE_API_KEY", "JEVGUARD_API_KEY"),
+        "auth_header": "Authorization",
+        "auth_prefix": "Bearer ",
+        "context_field": "state",
+    },
+    "gemini": {
+        "name": "gemini",
+        "default_endpoint": "https://generativelanguage.googleapis.com/v1beta/decisions",
+        "default_model": "gemini-decision-1",
+        "env_vars": ("GEMINI_API_KEY", "GOOGLE_API_KEY", "JEVGUARD_API_KEY"),
+        "auth_header": "x-goog-api-key",
+        "auth_prefix": "",
+        "context_field": "input",
+    },
+    "subq": {
+        "name": "subq",
+        "default_endpoint": "https://api.subq.ai/v1/systemone",
+        "default_model": "subq-snap-1.3",
+        "env_vars": ("SUBQ_API_KEY", "JEVGUARD_API_KEY"),
+        "auth_header": "Authorization",
+        "auth_prefix": "Bearer ",
+        "context_field": "state",
+    },
+}
+
+
+def _detect_provider_spec(
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    endpoint: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Resolves provider configuration from explicit provider, model prefix, or endpoint hostname."""
+    norm_provider = (provider or os.environ.get("JEVGUARD_PROVIDER") or "auto").strip().lower()
+    if norm_provider != "auto":
+        if norm_provider not in _PROVIDER_SPECS:
+            raise ValueError(f"Unsupported provider '{norm_provider}'. Expected one of: auto, typesafe, gemini, subq.")
+        return _PROVIDER_SPECS[norm_provider]
+
+    host = ""
+    if endpoint:
+        try:
+            host = (urllib.parse.urlsplit(endpoint.strip()).hostname or "").lower()
+        except Exception:
+            host = ""
+    if host == "generativelanguage.googleapis.com":
+        return _PROVIDER_SPECS["gemini"]
+    if host in ("api.subq.ai", "subq.ai"):
+        return _PROVIDER_SPECS["subq"]
+    if host in ("api.typesafe.ai", "typesafe.ai"):
+        return _PROVIDER_SPECS["typesafe"]
+
+    norm_model = (model or "").strip().lower()
+    if norm_model.startswith("gemini-"):
+        return _PROVIDER_SPECS["gemini"]
+    if norm_model.startswith("subq-"):
+        return _PROVIDER_SPECS["subq"]
+
+    return _PROVIDER_SPECS["typesafe"]
+
+
+def _resolve_provider_runtime(
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    endpoint_override: Optional[str] = None,
+) -> Tuple[Dict[str, Any], str, str, str]:
+    """Returns (spec, endpoint, model, api_key) for the selected decision provider."""
+    env_endpoint = str(os.environ.get("TYPESAFE_ENDPOINT") or os.environ.get("JEVGUARD_ENDPOINT") or "").strip()
+    raw_endpoint = (endpoint_override or env_endpoint or "").strip()
+    spec = _detect_provider_spec(provider=provider, model=model, endpoint=raw_endpoint)
+    effective_endpoint = raw_endpoint or spec["default_endpoint"]
+    effective_model = (model or "").strip() or spec["default_model"]
+    api_key = ""
+    for var in spec["env_vars"]:
+        val = str(os.environ.get(var, "")).strip()
+        if val:
+            api_key = val
+            break
+    return spec, effective_endpoint, effective_model, api_key
 
 
 def _sanitize_bool(val: Any, field_name: str = "field") -> bool:
@@ -1290,10 +1382,15 @@ class ToolRegistry:
                             "type": ["object", "array"],
                             "description": "Dictionary of question definitions mapping question keys to criteria (noul, score, choice).",
                         },
+                        "provider": {
+                            "type": "string",
+                            "enum": ["auto", "typesafe", "gemini", "subq"],
+                            "description": "Decision API provider (auto, typesafe, gemini, subq).",
+                            "default": "auto",
+                        },
                         "model": {
                             "type": "string",
-                            "description": "Target model identifier (default: jev-latest).",
-                            "default": "jev-latest",
+                            "description": "Target model identifier (e.g. jev-latest, gemini-decision-1, subq-snap-1.3).",
                         },
                         "auto_inject_escapes": {
                             "type": "boolean",
@@ -1395,10 +1492,15 @@ class ToolRegistry:
                             "type": ["object", "array"],
                             "description": "Optional questions dictionary to bind to the fingerprint.",
                         },
+                        "provider": {
+                            "type": "string",
+                            "enum": ["auto", "typesafe", "gemini", "subq"],
+                            "description": "Decision API provider (auto, typesafe, gemini, subq).",
+                            "default": "auto",
+                        },
                         "model": {
                             "type": "string",
-                            "description": "Target model identifier (default: jev-latest).",
-                            "default": "jev-latest",
+                            "description": "Target model identifier (e.g. jev-latest, gemini-decision-1, subq-snap-1.3).",
                         },
                         "auto_inject_escapes": {
                             "type": "boolean",
@@ -1769,8 +1871,12 @@ class ToolRegistry:
             # Prune state identically to evaluate so fingerprint matches live evaluation
             pruned_state = StatePruner.prune(state, collapse_whitespace=collapse_whitespace)
 
-            endpoint = str(os.environ.get("TYPESAFE_ENDPOINT") or os.environ.get("JEVGUARD_ENDPOINT") or "https://api.typesafe.ai/v1/systemone").strip()
-            api_key = str(os.environ.get("TYPESAFE_API_KEY", "")).strip()
+            raw_model = arguments.get("model")
+            provider_arg = arguments.get("provider")
+            spec, endpoint, model, api_key = _resolve_provider_runtime(
+                provider=provider_arg,
+                model=raw_model,
+            )
             tenant_id = hashlib.sha256(api_key.encode()).hexdigest()[:16] if api_key else None
 
             effective_ignore_keys = (
@@ -1856,14 +1962,16 @@ class ToolRegistry:
 
             state = arguments["state"]
             questions = arguments["questions"]
-            model = str(arguments.get("model", "jev-latest")).strip() or "jev-latest"
+            raw_model = arguments.get("model")
+            provider_arg = arguments.get("provider")
+            spec, endpoint, model, api_key = _resolve_provider_runtime(
+                provider=provider_arg,
+                model=raw_model,
+            )
             auto_inject = self._sanitize_bool(arguments.get("auto_inject_escapes", True), "auto_inject_escapes")
             bypass_cache = self._sanitize_bool(arguments.get("bypass_cache", False), "bypass_cache")
             timeout = max(0.1, min(self._sanitize_float(arguments.get("timeout", 10.0), "timeout", min_val=0.1, max_val=300.0), 300.0))
             ignore_keys = arguments.get("ignore_keys")
-
-            api_key = str(os.environ.get("TYPESAFE_API_KEY", "")).strip()
-            endpoint = str(os.environ.get("TYPESAFE_ENDPOINT") or os.environ.get("JEVGUARD_ENDPOINT") or "https://api.typesafe.ai/v1/systemone").strip()
 
             is_test = self.allow_test_mocks
             mock_answers = arguments.get("mock_answers") or arguments.get("_mock_answers")
@@ -1954,12 +2062,13 @@ class ToolRegistry:
                     except (ValueError, TypeError):
                         actual_tokens = tokens_estimate
             else:
+                primary_env = spec["env_vars"][0]
                 return {
                     "status": "error",
                     "success": False,
-                    "error": "TYPESAFE_API_KEY not configured in MCP settings or environment",
+                    "error": f"{primary_env} not configured in MCP settings or environment",
                     "error_type": "ConfigurationError",
-                    "message": "TYPESAFE_API_KEY not configured in MCP settings or environment",
+                    "message": f"{primary_env} not configured in MCP settings or environment",
                     "verdict": "MANUAL_REVIEW_REQUIRED",
                     "fallback_action": "MANUAL_REVIEW_REQUIRED",
                     "cache_fingerprint": fingerprint,
@@ -2550,14 +2659,20 @@ class ToolRegistry:
         canonical_endpoint = endpoint.strip()
         if not is_authorized_endpoint(canonical_endpoint):
             raise PermissionError(
-                f"Endpoint '{canonical_endpoint}' is not permitted. Only official TypeSafe AI endpoints or JEVGUARD_ALLOWED_ENDPOINTS are authorized."
+                f"Endpoint '{canonical_endpoint}' is not permitted. Only official Decision API endpoints or JEVGUARD_ALLOWED_ENDPOINTS are authorized."
             )
 
-        raw_bytes = json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8")
+        spec = _detect_provider_spec(model=str(payload.get("model", "")), endpoint=canonical_endpoint)
+        wire_payload: Dict[str, Any] = {
+            "model": payload.get("model", spec["default_model"]),
+            spec["context_field"]: payload.get("state"),
+            "questions": payload.get("questions", {}),
+        }
+        raw_bytes = json.dumps(wire_payload, separators=(",", ":"), default=str).encode("utf-8")
         headers = {
-            "Authorization": f"Bearer {api_key}",
+            spec["auth_header"]: f"{spec['auth_prefix']}{api_key}",
             "Content-Type": "application/json; charset=utf-8",
-            "User-Agent": "JevGuard-MCP/1.1.0",
+            "User-Agent": "JevGuard-MCP/1.2.0",
         }
 
         MAX_RESPONSE_BYTES = 10 * 1024 * 1024

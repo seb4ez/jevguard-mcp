@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jevguard-mcp"
-version = "1.1.0"
-description = "Official Model Context Protocol (MCP) server for JevGuard deterministic evaluation runtime."
+version = "1.2.0"
+description = "Zero-dependency MCP server for deterministic decision caching, certainty calibration, and routing across TypeSafe Jev, Google Gemini Decisions, and SubQ Snap."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
