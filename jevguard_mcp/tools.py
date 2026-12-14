@@ -278,7 +278,7 @@ class DeterministicCache:
         ttl_seconds: Optional[float] = None,
     ):
         self.db_path = get_default_cache_db_path(db_path)
-        self.max_memory_items = max(1, int(max_memory_items)) if max_memory_items is not None else 500
+        self.max_memory_items = max(0, int(max_memory_items)) if max_memory_items is not None else 500
         raw_ttl = os.environ.get("JEVGUARD_CACHE_TTL")
         parsed_ttl: float = 3600.0
         if raw_ttl is not None:
@@ -658,6 +658,9 @@ class DeterministicCache:
         tokens_estimate: int = 0,
         created_at: Optional[float] = None,
     ) -> None:
+        if self.max_memory_items <= 0:
+            return
+
         if fingerprint in self._memory_lru:
             existing = self._memory_lru.pop(fingerprint)
             hit_count = existing.get("hit_count", 0) + 1
@@ -898,6 +901,19 @@ class ResponseCalibrator:
 
         return calibrated, summary
 
+    @staticmethod
+    def _parse_probability(value: Any) -> Optional[float]:
+        """Parses a finite probability in [0.0, 1.0], rejecting booleans, NaN, and Infinity."""
+        if isinstance(value, bool):
+            return None
+        try:
+            parsed = float(value)
+        except (ValueError, TypeError):
+            return None
+        if math.isnan(parsed) or math.isinf(parsed) or parsed < 0.0 or parsed > 1.0:
+            return None
+        return parsed
+
     def _calibrate_choice(self, item: Dict[str, Any]) -> None:
         reasons: List[str] = []
         raw_choice = item.get("choice")
@@ -909,25 +925,18 @@ class ResponseCalibrator:
         has_invalid = False
         if isinstance(probs, dict):
             for k, v in probs.items():
-                try:
-                    val = float(v)
-                    if math.isnan(val) or math.isinf(val) or val < 0.0 or val > 1.0:
-                        has_invalid = True
-                    else:
-                        parsed_pairs.append((str(k), val))
-                except (ValueError, TypeError):
+                val = self._parse_probability(v)
+                if val is None:
                     has_invalid = True
+                else:
+                    parsed_pairs.append((str(k), val))
         else:
             has_invalid = True
 
         if not parsed_pairs:
-            try:
-                raw_conf = item.get("confidence", 0.0)
-                conf = float(raw_conf)
-                if math.isnan(conf) or math.isinf(conf) or conf < 0.0 or conf > 1.0:
-                    conf = 0.0
-                    has_invalid = True
-            except (ValueError, TypeError):
+            raw_conf = item.get("confidence", 0.0)
+            conf = self._parse_probability(raw_conf)
+            if conf is None:
                 conf = 0.0
                 has_invalid = True
 
@@ -994,14 +1003,12 @@ class ResponseCalibrator:
             conf = 0.0
             reasons.append("low_confidence")
         else:
-            try:
-                conf = float(raw_conf)
-                if math.isnan(conf) or math.isinf(conf) or conf < 0.0 or conf > 1.0:
-                    conf = 0.0
-                    reasons.append("invalid_probability")
-            except (ValueError, TypeError):
+            parsed_conf = self._parse_probability(raw_conf)
+            if parsed_conf is None:
                 conf = 0.0
                 reasons.append("invalid_probability")
+            else:
+                conf = parsed_conf
 
         probs = item.get("probabilities", {})
 
@@ -1012,16 +1019,12 @@ class ResponseCalibrator:
         if isinstance(probs, dict) and len(probs) >= 1:
             parsed_probs: List[float] = []
             for v in probs.values():
-                try:
-                    val = float(v)
-                    if math.isnan(val) or math.isinf(val) or val < 0.0 or val > 1.0:
-                        if "invalid_probability" not in reasons:
-                            reasons.append("invalid_probability")
-                    else:
-                        parsed_probs.append(val)
-                except (ValueError, TypeError):
+                val = self._parse_probability(v)
+                if val is None:
                     if "invalid_probability" not in reasons:
                         reasons.append("invalid_probability")
+                else:
+                    parsed_probs.append(val)
             if len(parsed_probs) >= 1:
                 prob_sum = sum(parsed_probs)
                 if abs(prob_sum - 1.0) > 0.05 and "invalid_probability_sum" not in reasons:
@@ -1057,25 +1060,22 @@ class ResponseCalibrator:
                 "reasons": ["missing_noul_value"],
             }
             return
-        try:
-            prob = float(val)
-        except (ValueError, TypeError):
+        prob = self._parse_probability(val)
+        if prob is None:
+            reasons_noul = ["invalid_probability"]
+            if not isinstance(val, bool):
+                try:
+                    raw_num = float(val)
+                    if not (math.isnan(raw_num) or math.isinf(raw_num)) and (raw_num < 0.0 or raw_num > 1.0):
+                        reasons_noul.append("invalid_noul_range")
+                except (ValueError, TypeError):
+                    pass
             item["is_ambiguous"] = True
             item["status"] = "AMBIGUOUS_STATE"
             item["calibration"] = {
                 "boundary_distance": 0.0,
                 "probability": 0.0,
-                "reasons": ["invalid_probability"],
-            }
-            return
-
-        if math.isnan(prob) or math.isinf(prob) or prob < 0.0 or prob > 1.0:
-            item["is_ambiguous"] = True
-            item["status"] = "AMBIGUOUS_STATE"
-            item["calibration"] = {
-                "boundary_distance": 0.0,
-                "probability": 0.0,
-                "reasons": ["invalid_probability", "invalid_noul_range"],
+                "reasons": reasons_noul,
             }
             return
 

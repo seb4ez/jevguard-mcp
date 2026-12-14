@@ -2902,6 +2902,27 @@ class TestAuditPointVerifications(unittest.TestCase):
         self.assertEqual(answers["action"]["status"], "AMBIGUOUS_STATE")
         self.assertIn("choice_not_in_criteria", answers["action"]["calibration"]["reasons"])
 
+    def test_response_calibrator_rejects_boolean_probabilities(self):
+        calibrator = ResponseCalibrator()
+        answers, telemetry = calibrator.calibrate({
+            "c_bool": {"type": "choice", "choice": "A", "probabilities": {"A": True, "B": False}},
+            "s_bool": {"type": "score", "score": 0.8, "confidence": True},
+            "n_bool": {"type": "noul", "noul": True},
+        })
+        self.assertEqual(telemetry["ambiguous_count"], 3)
+        for key in ("c_bool", "s_bool", "n_bool"):
+            self.assertTrue(answers[key]["is_ambiguous"])
+            self.assertEqual(answers[key]["status"], "AMBIGUOUS_STATE")
+            self.assertIn("invalid_probability", answers[key]["calibration"]["reasons"])
+
+    def test_cache_zero_memory_items_disables_lru_safely(self):
+        cache = DeterministicCache(db_path=":memory:", max_memory_items=0)
+        cache.put("fp_zero_lru", "jev-latest", {"ok": True}, 8)
+        self.assertEqual(len(cache._memory_lru), 0)
+        self.assertEqual(cache.get("fp_zero_lru"), {"ok": True})
+        self.assertEqual(len(cache._memory_lru), 0)
+        cache.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
